@@ -22,7 +22,20 @@ func writeClientConfig(out io.Writer, client, executable, state, policy string) 
 	if err != nil {
 		return err
 	}
-	args := []string{"serve", state, policy}
+	return writeClientConfigArgs(out, client, executable, []string{"serve", state, policy})
+}
+
+func writeHardenedClientConfig(out io.Writer, client, executable, socket string) error {
+	if !filepath.IsAbs(socket) {
+		return errors.New("transport socket path must be absolute")
+	}
+	return writeClientConfigArgs(out, client, executable, []string{"connect", socket})
+}
+
+func writeClientConfigArgs(out io.Writer, client, executable string, args []string) error {
+	if !filepath.IsAbs(executable) {
+		return errors.New("gateway executable path must be absolute")
+	}
 	switch client {
 	case "codex":
 		// JSON string and array escapes are compatible with TOML for valid Unix path characters.

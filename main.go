@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -41,6 +42,8 @@ var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 type policy struct {
 	Server      string          `json:"server"`
+	Mode        string          `json:"mode,omitempty"`
+	Isolation   isolationConfig `json:"isolation,omitempty"`
 	Command     string          `json:"command"`
 	Args        []string        `json:"args"`
 	Directory   string          `json:"directory,omitempty"`
@@ -61,6 +64,12 @@ func loadPolicy(path string) (policy, [32]byte, error) {
 	}
 	if decoder.Decode(new(any)) != io.EOF || p.Server == "" || !filepath.IsAbs(p.Command) {
 		return p, [32]byte{}, errors.New("invalid policy: expected one object, a server name and an absolute command path")
+	}
+	if p.Mode == "" {
+		p.Mode = "pilot"
+	}
+	if err := validateIsolationConfig(p.Mode, p.Isolation); err != nil {
+		return p, [32]byte{}, err
 	}
 	if p.Directory != "" && !filepath.IsAbs(p.Directory) {
 		return p, [32]byte{}, errors.New("upstream directory must be absolute")
@@ -97,7 +106,8 @@ func openStore(dir string) (*sql.DB, error) {
 	db.SetMaxOpenConns(1)
 	_, err = db.Exec(`
  CREATE TABLE IF NOT EXISTS tool_pins (
- server TEXT NOT NULL, tool TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(server,tool)
+ server TEXT NOT NULL, tool TEXT NOT NULL, digest TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(server,tool)
  );
  CREATE TABLE IF NOT EXISTS calls (
  id INTEGER PRIMARY KEY, session TEXT NOT NULL, server TEXT NOT NULL, tool TEXT NOT NULL,
@@ -112,6 +122,12 @@ func openStore(dir string) (*sql.DB, error) {
  CREATE TRIGGER IF NOT EXISTS audit_update AFTER UPDATE OF state ON calls WHEN new.state <> old.state BEGIN
  INSERT INTO audit(call_id,at,state) VALUES(new.id,strftime('%Y-%m-%dT%H:%M:%fZ','now'),new.state);
  END;`)
+	if err == nil {
+		err = migratePins(db)
+	}
+	if err == nil {
+		err = os.Chmod(filepath.Join(dir, "gateway.sqlite"), 0600)
+	}
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -158,6 +174,22 @@ type gateway struct {
 
 func toolError(message string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: message}}}
+}
+
+func filterOutput(response *mcp.CallToolResult) (*mcp.CallToolResult, bool) {
+	if response == nil {
+		return nil, false
+	}
+	filtered := &mcp.CallToolResult{IsError: response.IsError, StructuredContent: response.StructuredContent}
+	for _, content := range response.Content {
+		text, ok := content.(*mcp.TextContent)
+		if !ok {
+			return nil, false
+		}
+		filtered.Content = append(filtered.Content, &mcp.TextContent{Text: text.Text})
+	}
+	encoded, err := json.Marshal(filtered)
+	return filtered, err == nil && len(encoded) <= outputLimit
 }
 
 func fingerprint(tool *mcp.Tool) [32]byte {
@@ -283,15 +315,8 @@ func (g *gateway) call(ctx context.Context, req *mcp.CallToolRequest) *mcp.CallT
 	if err != nil || response == nil {
 		return g.finish(id, "dispatching", "indeterminate")
 	}
-	// Suppress upstream metadata, resource links, and active content for the pilot.
-	response.Meta = nil
-	for _, content := range response.Content {
-		if _, ok := content.(*mcp.TextContent); !ok {
-			return g.finish(id, "dispatching", "output_blocked")
-		}
-	}
-	encoded, err := json.Marshal(response)
-	if err != nil || len(encoded) > outputLimit {
+	response, ok := filterOutput(response)
+	if !ok {
 		return g.finish(id, "dispatching", "output_blocked")
 	}
 	if response.IsError {
@@ -344,23 +369,25 @@ func (g *gateway) wait(ctx context.Context, id int64, deadline time.Time) (strin
 	}
 }
 
-func serve(ctx context.Context, db *sql.DB, dir, path string) error {
+func acquireStateLock(dir string) (*os.File, error) {
 	lock, err := os.OpenFile(filepath.Join(dir, "serve.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer lock.Close()
 	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return errors.New("another gateway is serving this state directory")
+		lock.Close()
+		return nil, errors.New("another gateway is serving this state directory")
 	}
-	if _, err = db.Exec(`UPDATE calls SET state=CASE WHEN state='dispatching' THEN 'indeterminate' ELSE 'expired' END,summary='{}'
- WHERE state IN ('dispatching','pending','approved','allowed')`); err != nil {
-		return err
-	}
-	p, revision, err := loadPolicy(path)
-	if err != nil {
-		return err
-	}
+	return lock, nil
+}
+
+func recoverCalls(db *sql.DB) error {
+	_, err := db.Exec(`UPDATE calls SET state=CASE WHEN state='dispatching' THEN 'indeterminate' ELSE 'expired' END,summary='{}'
+ WHERE state IN ('dispatching','pending','approved','allowed')`)
+	return err
+}
+
+func buildGateway(ctx context.Context, db *sql.DB, p policy, revision [32]byte, path string) (*mcp.Server, *mcp.ClientSession, error) {
 	command := exec.CommandContext(ctx, p.Command, p.Args...)
 	command.Dir = p.Directory
 	command.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
@@ -372,20 +399,20 @@ func serve(ctx context.Context, db *sql.DB, dir, path string) error {
 			command.Env = append(command.Env, name+"="+value)
 		}
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "mcp-security-gateway", Version: "0.1.0"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "mcp-security-gateway", Version: "0.2.0"}, nil)
 	setupCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	upstream, err := client.Connect(setupCtx, &mcp.CommandTransport{Command: command}, nil)
 	if err != nil {
-		return errors.New("could not connect to configured MCP server")
+		return nil, nil, errors.New("could not connect to configured MCP server")
 	}
-	defer upstream.Close()
 	g := gateway{db: db, upstream: upstream, policy: p, revision: revision, session: fmt.Sprintf("%x", time.Now().UnixNano()), policyPath: path, tools: map[string]*mcp.Tool{}}
 	catalog, err := g.catalog(setupCtx)
 	if err != nil {
-		return errors.New("could not read upstream tool catalog")
+		upstream.Close()
+		return nil, nil, errors.New("could not read upstream tool catalog")
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: "mcp-security-gateway", Version: "0.1.0"}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "mcp-security-gateway", Version: "0.2.0"}, nil)
 	for name, tool := range catalog {
 		action := p.Tools[name].Action
 		if action == "allow" || action == "approve" {
@@ -394,15 +421,13 @@ func serve(ctx context.Context, db *sql.DB, dir, path string) error {
 				continue
 			}
 			digest := fmt.Sprintf("%x", fingerprint(tool))
-			if _, err := db.Exec("INSERT OR IGNORE INTO tool_pins(server,tool,digest) VALUES(?,?,?)", p.Server, name, digest); err != nil {
-				return err
+			confirmed, err := observeTool(db, p.Server, name, digest)
+			if err != nil {
+				upstream.Close()
+				return nil, nil, err
 			}
-			var pinned string
-			if err := db.QueryRow("SELECT digest FROM tool_pins WHERE server=? AND tool=?", p.Server, name).Scan(&pinned); err != nil {
-				return err
-			}
-			if pinned != digest {
-				fmt.Fprintln(os.Stderr, "Tool definition changed:", name)
+			if !confirmed {
+				fmt.Fprintf(os.Stderr, "Tool definition requires exact operator confirmation: server=%s tool=%s digest=%s\n", p.Server, name, digest)
 				continue
 			}
 			g.tools[name] = tool
@@ -419,7 +444,103 @@ func serve(ctx context.Context, db *sql.DB, dir, path string) error {
 			return next(ctx, method, req)
 		}
 	})
+	return server, upstream, nil
+}
+
+func serve(ctx context.Context, db *sql.DB, dir, path string, p policy, revision [32]byte) error {
+	if p.Mode != "pilot" {
+		return errors.New("hardened policy refuses stdio serve; run daemon and configure clients through connect")
+	}
+	lock, err := acquireStateLock(dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := recoverCalls(db); err != nil {
+		return err
+	}
+	server, upstream, err := buildGateway(ctx, db, p, revision, path)
+	if err != nil {
+		return err
+	}
+	defer upstream.Close()
 	return server.Run(ctx, &mcp.StdioTransport{})
+}
+
+func daemon(ctx context.Context, db *sql.DB, dir, path string, p policy, revision [32]byte) error {
+	if p.Mode != "hardened" {
+		return errors.New("daemon requires a hardened policy")
+	}
+	if err := validateHardenedRuntime(p, path, dir); err != nil {
+		return err
+	}
+	lock, err := acquireStateLock(dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := recoverCalls(db); err != nil {
+		return err
+	}
+	server, upstream, err := buildGateway(ctx, db, p, revision, path)
+	if err != nil {
+		return err
+	}
+	defer upstream.Close()
+	agentListener, err := listenIsolated(p.Isolation.TransportSocket, p.Isolation.ServiceUID, p.Isolation.AgentGID)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		agentListener.Close()
+		os.Remove(p.Isolation.TransportSocket)
+	}()
+	operatorListener, err := listenIsolated(p.Isolation.OperatorSocket, p.Isolation.ServiceUID, p.Isolation.OperatorGID)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		operatorListener.Close()
+		os.Remove(p.Isolation.OperatorSocket)
+	}()
+	errs := make(chan error, 2)
+	go func() {
+		for {
+			conn, acceptErr := agentListener.AcceptUnix()
+			if acceptErr != nil {
+				errs <- acceptErr
+				return
+			}
+			go func(conn *net.UnixConn) {
+				session, connectErr := server.Connect(ctx, &mcp.IOTransport{Reader: conn, Writer: conn}, nil)
+				if connectErr == nil {
+					connectErr = session.Wait()
+				}
+				if connectErr != nil && ctx.Err() == nil {
+					fmt.Fprintln(os.Stderr, "agent connection closed:", connectErr)
+				}
+			}(conn)
+		}
+	}()
+	go func() {
+		for {
+			conn, acceptErr := operatorListener.AcceptUnix()
+			if acceptErr != nil {
+				errs <- acceptErr
+				return
+			}
+			go serveOperatorConnection(db, conn)
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-errs:
+		if errors.Is(err, net.ErrClosed) && ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
 }
 
 func demo(ctx context.Context) error {
@@ -435,37 +556,6 @@ func demo(ctx context.Context) error {
 	return server.Run(ctx, &mcp.StdioTransport{})
 }
 
-func printRows(db *sql.DB, query string) error {
-	rows, err := db.Query(query)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	columns, err := rows.Columns()
-	if err != nil {
-		return err
-	}
-	encoder := json.NewEncoder(os.Stdout)
-	for rows.Next() {
-		values := make([]any, len(columns))
-		targets := make([]any, len(columns))
-		for index := range targets {
-			targets[index] = &values[index]
-		}
-		if err = rows.Scan(targets...); err != nil {
-			return err
-		}
-		entry := map[string]any{}
-		for index, name := range columns {
-			entry[name] = values[index]
-		}
-		if err = encoder.Encode(entry); err != nil {
-			return err
-		}
-	}
-	return rows.Err()
-}
-
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] == "config" {
 		if len(args) != 4 || args[2] == "" || args[3] == "" {
@@ -475,13 +565,67 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		policyPath, err := filepath.Abs(args[3])
+		if err != nil {
+			return err
+		}
+		p, _, err := loadPolicy(policyPath)
+		if err != nil {
+			return err
+		}
+		if p.Mode == "hardened" {
+			return writeHardenedClientConfig(os.Stdout, args[1], executable, p.Isolation.TransportSocket)
+		}
 		return writeClientConfig(os.Stdout, args[1], executable, args[2], args[3])
 	}
 	if len(args) == 1 && args[0] == "demo" {
 		return demo(ctx)
 	}
+	if len(args) == 2 && args[0] == "connect" {
+		if !filepath.IsAbs(args[1]) {
+			return errors.New("usage: gateway connect ABSOLUTE_TRANSPORT_SOCKET")
+		}
+		return proxyStdio(ctx.Done(), args[1], os.Stdin, os.Stdout)
+	}
+	if len(args) >= 3 && args[0] == "operator" {
+		if !filepath.IsAbs(args[1]) {
+			return errors.New("usage: gateway operator ABSOLUTE_OPERATOR_SOCKET ACTION [ARGS...]")
+		}
+		return operatorCommand(ctx, args[1], operatorRequest{Action: args[2], Args: args[3:]}, os.Stdout)
+	}
+	if len(args) == 3 && (args[0] == "serve" || args[0] == "daemon") {
+		dir, err := filepath.Abs(args[1])
+		if err != nil {
+			return err
+		}
+		policyPath, err := filepath.Abs(args[2])
+		if err != nil {
+			return err
+		}
+		p, revision, err := loadPolicy(policyPath)
+		if err != nil {
+			return err
+		}
+		if args[0] == "daemon" {
+			if p.Mode != "hardened" {
+				return errors.New("daemon requires a hardened policy")
+			}
+			if err := validateHardenedRuntime(p, policyPath, dir); err != nil {
+				return err
+			}
+		}
+		db, err := openStore(dir)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		if args[0] == "serve" {
+			return serve(ctx, db, dir, policyPath, p, revision)
+		}
+		return daemon(ctx, db, dir, policyPath, p, revision)
+	}
 	if len(args) < 2 {
-		return errors.New("usage: gateway demo | config CLIENT STATE POLICY | serve STATE POLICY | pending STATE | approve STATE ID | deny STATE ID | audit STATE")
+		return errors.New("usage: gateway demo | config CLIENT STATE POLICY | serve|daemon STATE POLICY | connect SOCKET | operator SOCKET ACTION [ARGS] | pending|audit|pins STATE | approve|deny STATE ID | confirm-tool STATE SERVER TOOL DIGEST")
 	}
 	dir, err := filepath.Abs(args[1])
 	if err != nil {
@@ -493,11 +637,6 @@ func run(ctx context.Context, args []string) error {
 	}
 	defer db.Close()
 	switch args[0] {
-	case "serve":
-		if len(args) != 3 {
-			return errors.New("usage: gateway serve STATE POLICY")
-		}
-		return serve(ctx, db, dir, args[2])
 	case "pending":
 		if len(args) != 2 {
 			return errors.New("usage: gateway pending STATE")
@@ -510,38 +649,29 @@ func run(ctx context.Context, args []string) error {
 		}
 		return printRows(db, `SELECT a.seq,a.at,a.call_id,c.session,c.server,c.tool,c.rule,c.policy,a.state
   FROM audit a JOIN calls c ON c.id=a.call_id ORDER BY a.seq`)
-	case "review":
-		if len(args) != 4 {
-			return errors.New("usage: gateway review STATE SERVER TOOL")
+	case "pins":
+		if len(args) != 2 {
+			return errors.New("usage: gateway pins STATE")
 		}
-		lock, err := os.OpenFile(filepath.Join(dir, "serve.lock"), os.O_CREATE|os.O_RDWR, 0600)
-		if err != nil {
+		return printRows(db, pinsQuery)
+	case "confirm-tool":
+		if len(args) != 5 {
+			return errors.New("usage: gateway confirm-tool STATE SERVER TOOL EXACT_DIGEST")
+		}
+		if err := confirmTool(db, args[2], args[3], args[4]); err != nil {
 			return err
 		}
-		defer lock.Close()
-		if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			return errors.New("stop the gateway before recording a tool review")
-		}
-		_, err = db.Exec("DELETE FROM tool_pins WHERE server=? AND tool=?", args[2], args[3])
-		return err
+		fmt.Println("confirmed; restart the gateway to expose the tool")
+		return nil
+	case "review":
+		return errors.New("review no longer authorizes definitions; use pins and confirm-tool with the exact observed digest")
 	case "approve", "deny":
 		if len(args) != 3 {
 			return errors.New("usage: gateway approve|deny STATE ID")
 		}
-		var id int64
-		if err = json.Unmarshal([]byte(args[2]), &id); err != nil || id <= 0 {
-			return errors.New("invalid request ID")
-		}
-		state := "approved"
-		if args[0] == "deny" {
-			state = "denied"
-		}
-		changed, err := change(db, id, "pending", state, true)
+		state, err := decide(db, args[0], args[2])
 		if err != nil {
 			return err
-		}
-		if !changed {
-			return errors.New("request is no longer pending or has expired")
 		}
 		fmt.Println(state)
 		return nil

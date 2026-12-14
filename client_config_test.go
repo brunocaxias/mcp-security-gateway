@@ -55,3 +55,23 @@ func TestClientConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestHardenedClientConfigUsesStdioConnector(t *testing.T) {
+	dir := t.TempDir()
+	executable := filepath.Join(dir, "gateway")
+	socket := filepath.Join(dir, "agent.sock")
+	for _, target := range []string{"codex", "claude-code", "claude-desktop"} {
+		t.Run(target, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := writeHardenedClientConfig(&out, target, executable, socket); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), "connect") || !strings.Contains(out.String(), socket) {
+				t.Fatalf("hardened config did not use stdio connector: %s", out.String())
+			}
+			if target == "claude-code" && !strings.Contains(out.String(), `"type": "stdio"`) {
+				t.Fatalf("Claude Code config did not declare stdio: %s", out.String())
+			}
+		})
+	}
+}

@@ -1,0 +1,19 @@
+{
+  "server": "demo-library",
+  "mode": "hardened",
+  "isolation": {
+    "service_uid": 991,
+    "operator_uid": 1000,
+    "agent_gid": 992,
+    "operator_gid": 993,
+    "transport_socket": "/run/mcp-security-gateway/agent/gateway.sock",
+    "operator_socket": "/run/mcp-security-gateway/operator/gateway.sock"
+  },
+  "command": "/usr/local/libexec/mcp-security-gateway/gateway",
+  "args": ["demo"],
+  "tools": {
+    "lookup": {"action": "allow"},
+    "read_private": {"action": "approve", "review_fields": ["topic"]},
+    "read_hidden": {"action": "block"}
+  }
+}

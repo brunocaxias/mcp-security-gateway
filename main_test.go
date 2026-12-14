@@ -63,6 +63,36 @@ func TestPilot(t *testing.T) {
 		}
 		return session
 	}
+	initial := connect()
+	initialCatalog, err := initial.ListTools(ctx, nil)
+	if err != nil || len(initialCatalog.Tools) != 0 {
+		t.Fatalf("unconfirmed tools must be hidden, got %v (%v)", initialCatalog, err)
+	}
+	if err := initial.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.Query("SELECT server,tool,digest FROM tool_candidates ORDER BY tool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type candidate struct{ server, tool, digest string }
+	var candidates []candidate
+	for rows.Next() {
+		var item candidate
+		if err := rows.Scan(&item.server, &item.tool, &item.digest); err != nil {
+			t.Fatal(err)
+		}
+		candidates = append(candidates, item)
+	}
+	rows.Close()
+	for _, item := range candidates {
+		if err := confirmTool(db, item.server, item.tool, item.digest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(candidates) != 2 {
+		t.Fatalf("expected two confirmation candidates, got %d", len(candidates))
+	}
 	session := connect()
 	defer session.Close()
 	catalog, err := session.ListTools(ctx, nil)
