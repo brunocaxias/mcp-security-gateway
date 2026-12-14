@@ -1,0 +1,10 @@
+{
+  "server": "demo-library",
+  "command": "/absolute/path/to/gateway",
+  "args": ["demo"],
+  "tools": {
+    "lookup": {"action": "allow"},
+    "read_private": {"action": "approve", "review_fields": ["topic"]},
+    "read_hidden": {"action": "block"}
+  }
+}
