@@ -14,7 +14,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -34,11 +36,16 @@ type rule struct {
 	Action       string   `json:"action"`
 	ReviewFields []string `json:"review_fields,omitempty"`
 }
+
+var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 type policy struct {
-	Server  string          `json:"server"`
-	Command string          `json:"command"`
-	Args    []string        `json:"args"`
-	Tools   map[string]rule `json:"tools"`
+	Server      string          `json:"server"`
+	Command     string          `json:"command"`
+	Args        []string        `json:"args"`
+	Directory   string          `json:"directory,omitempty"`
+	EnvFromHost []string        `json:"env_from_host,omitempty"`
+	Tools       map[string]rule `json:"tools"`
 }
 
 func loadPolicy(path string) (policy, [32]byte, error) {
@@ -54,6 +61,14 @@ func loadPolicy(path string) (policy, [32]byte, error) {
 	}
 	if decoder.Decode(new(any)) != io.EOF || p.Server == "" || !filepath.IsAbs(p.Command) {
 		return p, [32]byte{}, errors.New("invalid policy: expected one object, a server name and an absolute command path")
+	}
+	if p.Directory != "" && !filepath.IsAbs(p.Directory) {
+		return p, [32]byte{}, errors.New("upstream directory must be absolute")
+	}
+	for _, name := range p.EnvFromHost {
+		if !environmentName.MatchString(name) {
+			return p, [32]byte{}, errors.New("invalid upstream environment variable name")
+		}
 	}
 	for name, rule := range p.Tools {
 		if name == "" || !slices.Contains([]string{"allow", "approve", "block"}, rule.Action) {
@@ -347,7 +362,16 @@ func serve(ctx context.Context, db *sql.DB, dir, path string) error {
 		return err
 	}
 	command := exec.CommandContext(ctx, p.Command, p.Args...)
+	command.Dir = p.Directory
 	command.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
+	for _, name := range p.EnvFromHost {
+		if value, present := os.LookupEnv(name); present {
+			command.Env = slices.DeleteFunc(command.Env, func(entry string) bool {
+				return strings.HasPrefix(entry, name+"=")
+			})
+			command.Env = append(command.Env, name+"="+value)
+		}
+	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "mcp-security-gateway", Version: "0.1.0"}, nil)
 	setupCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -443,11 +467,21 @@ func printRows(db *sql.DB, query string) error {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "config" {
+		if len(args) != 4 || args[2] == "" || args[3] == "" {
+			return errors.New(clientConfigUsage)
+		}
+		executable, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		return writeClientConfig(os.Stdout, args[1], executable, args[2], args[3])
+	}
 	if len(args) == 1 && args[0] == "demo" {
 		return demo(ctx)
 	}
 	if len(args) < 2 {
-		return errors.New("usage: gateway demo | serve STATE POLICY | pending STATE | approve STATE ID | deny STATE ID | audit STATE")
+		return errors.New("usage: gateway demo | config CLIENT STATE POLICY | serve STATE POLICY | pending STATE | approve STATE ID | deny STATE ID | audit STATE")
 	}
 	dir, err := filepath.Abs(args[1])
 	if err != nil {

@@ -2,7 +2,7 @@
 
 ## Confirmed stack
 
-Go and the official MCP Go SDK implement a standalone Linux binary. SQLite stores local approval state and audit events. Codex CLI uses stdio to launch the gateway, which uses stdio to launch the operator's configured upstream. The CLI offers serve, pending, approve, deny and audit commands. The demo command runs the sample upstream.
+Go and the official MCP Go SDK implement a standalone Linux and macOS binary. SQLite stores local approval state and audit events. Local Codex and Claude surfaces use stdio to launch the gateway, which uses stdio to launch the operator's configured upstream. The config command prints Codex TOML, Claude Code project JSON or Claude Desktop JSON, with absolute launch paths and no writes to host configuration. Concurrent client processes use separate state directories. The CLI offers serve, pending, approve, deny and audit commands. The demo command runs the sample upstream.
 
 ## Policy and state
 

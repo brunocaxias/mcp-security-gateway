@@ -1,6 +1,6 @@
 # MCP Security Gateway
 
-Local Linux gateway for read-only MCP tools. The Codex CLI starts the gateway over stdio, and the gateway starts a trusted MCP server. Use a separate terminal to review approvals and inspect the local SQLite audit.
+Local gateway for read-only MCP tools. Codex and Claude clients that run local MCP commands start the gateway over stdio, and the gateway starts a trusted MCP server. Use a separate terminal to review approvals and inspect the local SQLite audit.
 
 ## Run the pilot
 
@@ -25,6 +25,29 @@ Ask Codex to call `lookup` with topic `gardens`, then `read_private` with the sa
 ```
 
 Use `approve` in place of `deny` to allow a single pending request. Pending requests expire after 60 seconds. Restart the Codex session after policy changes. If a tool definition changes, stop the gateway, review the upstream definition, then run `gateway review STATE SERVER TOOL` to allow the next launch to pin the revised definition. Only one serving process can use a state directory at a time.
+
+## Configure Codex or Claude
+
+After building the gateway and preparing a policy, print a configuration block for your client. The command prints to stdout and leaves existing client settings intact.
+
+```sh
+/path/to/gateway config codex /path/to/state-codex /path/to/policy.json
+/path/to/gateway config claude-code /path/to/state-claude-code /path/to/policy.json
+/path/to/gateway config claude-desktop /path/to/state-claude-desktop /path/to/policy.json
+```
+
+| Local client | Where to put the generated entry |
+| --- | --- |
+| Codex CLI and Codex IDE extension | Add the TOML section to your Codex `config.toml`. |
+| Codex desktop app | In a local workspace, use the MCP settings to add the printed command and arguments, or open the Codex configuration from Settings and add the TOML section. |
+| Claude Code CLI, VS Code and JetBrains | Merge the generated entry into the project's `.mcp.json`. Keep machine-specific absolute paths out of shared commits. Verify the connection from Claude Code's MCP menu. |
+| Claude Desktop local chat on macOS | Merge the generated entry into `~/Library/Application Support/Claude/claude_desktop_config.json`, then quit and reopen Claude Desktop. |
+
+When merging JSON, add the `security_gateway` key inside the existing `mcpServers` object. In every client, use the gateway entry as the route to the target MCP server and check for a separate direct entry that would bypass it. Desktop and IDE sessions still use the gateway commands in a terminal for approvals. Leave the client's own approval settings at their normal values. For the same policy across clients, use the same policy file and give each simultaneous gateway process its own state directory. Approval IDs and audit events belong to that directory.
+
+The gateway's local targets are Linux and macOS. Native Windows execution and browser or cloud sessions are outside these configurations. Both the client and the upstream use local processes. The configured upstream command must be installed in that execution environment and use an absolute path. GUI clients can start with a different working directory from your terminal. Use absolute upstream file arguments or set the policy’s optional `directory` to an absolute path. If an upstream needs variables supplied by the host, list their names in the policy’s optional `env_from_host` array, such as `["LIBRARY_API_TOKEN"]`. Configure the values in the client’s MCP environment or launch environment. The gateway forwards only explicitly selected host variables to the upstream, in addition to its default PATH and LANG.
+
+References: [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=app), [Claude Code MCP configuration](https://code.claude.com/docs/en/mcp), [Claude Code settings across local clients](https://code.claude.com/docs/en/settings), [Claude Desktop local setup](https://py.sdk.modelcontextprotocol.io/get-started/real-host/).
 
 ## Trust and privacy
 
